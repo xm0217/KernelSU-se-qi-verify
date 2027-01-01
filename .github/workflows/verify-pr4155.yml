@@ -1,0 +1,97 @@
+name: Verify KernelSU PR 4155
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lkm-android15-6-6:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/ylarod/ddk-min:android15-6.6-20261202
+      options: --privileged
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v7
+        with:
+          repository: wqhlgr888/KernelSU
+          ref: 597e5d3821e70b7f29b160c48d0e05241f0951bd
+      - name: Build kernelsu.ko
+        run: |
+          git config --global --add safe.directory "$(pwd)"
+          cd kernel
+          echo "=== Building kernelsu.ko for android15-6.6 ==="
+          CONFIG_KSU=m CC=clang make
+          ls -lh kernelsu.ko
+      - name: Upload kernelsu.ko
+        uses: actions/upload-artifact@v7
+        with:
+          name: android15-6.6-lkm
+          path: kernel/kernelsu.ko
+
+  ksud-arm64:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v7
+        with:
+          repository: wqhlgr888/KernelSU
+          ref: 597e5d3821e70b7f29b160c48d0e05241f0951bd
+          fetch-depth: 0
+      - name: Setup Rust target
+        run: |
+          rustup update stable
+          rustup target add aarch64-linux-android
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: userspace/ksud
+          cache-targets: false
+      - name: Setup NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r29
+      - name: Build ksud
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          source .github/scripts/setup-rust-build.sh aarch64-linux-android 26
+          cargo build --target "$TRIPLE" --release --manifest-path ./userspace/ksud/Cargo.toml
+          ls -lh target/aarch64-linux-android/release/ksud
+      - name: Upload ksud
+        uses: actions/upload-artifact@v7
+        with:
+          name: ksud-aarch64-linux-android
+          path: target/aarch64-linux-android/release/ksud
+
+  manager:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./manager
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v7
+        with:
+          repository: wqhlgr888/KernelSU
+          ref: 597e5d3821e70b7f29b160c48d0e05241f0951bd
+          fetch-depth: 0
+      - name: Setup Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+      - name: Compile manager APK
+        run: ./gradlew clean assembleDebug
+      - name: Upload manager APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: manager-debug
+          path: manager/app/build/outputs/apk/debug/*.apk

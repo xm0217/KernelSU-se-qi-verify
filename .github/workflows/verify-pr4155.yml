@@ -1,4 +1,4 @@
-name: Verify KernelSU PR 4155
+name: Build final KernelSU PR4155 se_qi APK
 
 on:
   push:
@@ -6,10 +6,52 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
+
+env:
+  KEY_ALIAS: self-key
+  KEYSTORE_PASSWORD: KsuSelfBuild2027
+  KEY_PASSWORD: KsuSelfBuild2027
 
 jobs:
-  lkm-android15-6-6:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      expected_size: ${{ steps.gen.outputs.expected_size }}
+      expected_hash: ${{ steps.gen.outputs.expected_hash }}
+    steps:
+      - name: Generate ephemeral signing key
+        id: gen
+        run: |
+          set -euo pipefail
+          keytool -genkeypair \
+            -alias "$KEY_ALIAS" \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=KernelSU se_qi self build" \
+            -storetype JKS \
+            -storepass "$KEYSTORE_PASSWORD" \
+            -keypass "$KEY_PASSWORD" \
+            -keystore self-key.jks
+          keytool -exportcert -alias "$KEY_ALIAS" -keystore self-key.jks \
+            -storepass "$KEYSTORE_PASSWORD" -file self-cert.der
+          SIZE_DEC=$(stat -c%s self-cert.der)
+          SIZE_HEX=$(printf '0x%04x' "$SIZE_DEC")
+          HASH=$(sha256sum self-cert.der | awk '{print $1}')
+          echo "expected_size=$SIZE_HEX" >> "$GITHUB_OUTPUT"
+          echo "expected_hash=$HASH" >> "$GITHUB_OUTPUT"
+          echo "Certificate size: $SIZE_HEX ($SIZE_DEC bytes)"
+          echo "Certificate SHA-256: $HASH"
+      - name: Upload signing key for this run
+        uses: actions/upload-artifact@v7
+        with:
+          name: signing-key
+          path: |
+            self-key.jks
+            self-cert.der
+          retention-days: 1
+
+  lkm:
+    needs: prepare
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/ylarod/ddk-min:android15-6.6-20261202
@@ -20,20 +62,27 @@ jobs:
         with:
           repository: wqhlgr888/KernelSU
           ref: 597e5d3821e70b7f29b160c48d0e05241f0951bd
-      - name: Build kernelsu.ko
+      - name: Build kernelsu.ko with package and certificate binding
+        env:
+          EXPECTED_SIZE: ${{ needs.prepare.outputs.expected_size }}
+          EXPECTED_HASH: ${{ needs.prepare.outputs.expected_hash }}
         run: |
+          set -euo pipefail
           git config --global --add safe.directory "$(pwd)"
           cd kernel
-          echo "=== Building kernelsu.ko for android15-6.6 ==="
-          CONFIG_KSU=m CC=clang make
+          CONFIG_KSU=m CC=clang make \
+            KSU_PACKAGE_NAME=me.weishu.kernelsu \
+            KSU_EXPECTED_SIZE="$EXPECTED_SIZE" \
+            KSU_EXPECTED_HASH="$EXPECTED_HASH"
           ls -lh kernelsu.ko
       - name: Upload kernelsu.ko
         uses: actions/upload-artifact@v7
         with:
-          name: android15-6.6-lkm
+          name: lkm-android15-6-6
           path: kernel/kernelsu.ko
 
-  ksud-arm64:
+  ksud:
+    needs: [lkm]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout PR head
@@ -42,24 +91,40 @@ jobs:
           repository: wqhlgr888/KernelSU
           ref: 597e5d3821e70b7f29b160c48d0e05241f0951bd
           fetch-depth: 0
+      - name: Download LKM artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: lkm-android15-6-6
+          path: lkm
       - name: Setup Rust target
         run: |
           rustup update stable
           rustup target add aarch64-linux-android
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: userspace/ksud
-          cache-targets: false
       - name: Setup NDK
-        uses: nttld/setup-ndk@v1
         id: setup-ndk
+        uses: nttld/setup-ndk@v1
         with:
           ndk-version: r29
-      - name: Build ksud
+      - name: Build ksuinit arm64
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
+          set -euo pipefail
+          source .github/scripts/setup-rust-build.sh aarch64-linux-android 26
+          BUILTINS="$($CLANG_PATH --print-resource-dir)/lib/linux/libclang_rt.builtins-aarch64-android.a"
+          test -f "$BUILTINS"
+          export RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wno-unused-command-line-argument -C link-arg=$BUILTINS"
+          cargo build --package ksuinit --target=aarch64-linux-android --release
+          ls -lh target/aarch64-linux-android/release/ksuinit
+      - name: Build ksud arm64 with embedded LKM and ksuinit
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          KSU_PACKAGE_NAME: me.weishu.kernelsu
+        run: |
+          set -euo pipefail
+          cp lkm/kernelsu.ko userspace/ksud/bin/aarch64/android15-6.6_kernelsu.ko
+          cp target/aarch64-linux-android/release/ksuinit userspace/ksud/bin/aarch64/ksuinit
+          ls -lh userspace/ksud/bin/aarch64/
           source .github/scripts/setup-rust-build.sh aarch64-linux-android 26
           cargo build --target "$TRIPLE" --release --manifest-path ./userspace/ksud/Cargo.toml
           ls -lh target/aarch64-linux-android/release/ksud
@@ -70,6 +135,7 @@ jobs:
           path: target/aarch64-linux-android/release/ksud
 
   manager:
+    needs: prepare
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -81,6 +147,23 @@ jobs:
           repository: wqhlgr888/KernelSU
           ref: 597e5d3821e70b7f29b160c48d0e05241f0951bd
           fetch-depth: 0
+      - name: Download signing key
+        uses: actions/download-artifact@v8
+        with:
+          name: signing-key
+          path: signing
+      - name: Configure release signing
+        run: |
+          set -euo pipefail
+          cp ../signing/self-key.jks self-key.jks
+          test -f gradle.properties
+          echo >> gradle.properties
+          {
+            echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
+            echo "KEY_ALIAS=$KEY_ALIAS"
+            echo "KEY_PASSWORD=$KEY_PASSWORD"
+            echo "KEYSTORE_FILE=self-key.jks"
+          } >> gradle.properties
       - name: Setup Java
         uses: actions/setup-java@v6
         with:
@@ -88,10 +171,91 @@ jobs:
           java-version: 21
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
-      - name: Compile manager APK
-        run: ./gradlew clean assembleDebug
-      - name: Upload manager APK
+      - name: Build signed release APK
+        run: ./gradlew clean assembleRelease
+      - name: Upload release APK
         uses: actions/upload-artifact@v7
         with:
-          name: manager-debug
-          path: manager/app/build/outputs/apk/debug/*.apk
+          name: manager-release-apk
+          path: manager/app/build/outputs/apk/release/*.apk
+
+  repack:
+    needs: [prepare, lkm, manager, ksud]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v7
+        with:
+          repository: wqhlgr888/KernelSU
+          ref: 597e5d3821e70b7f29b160c48d0e05241f0951bd
+      - name: Download manager APK
+        uses: actions/download-artifact@v8
+        with:
+          name: manager-release-apk
+          path: manager/app/build/outputs/apk/release
+      - name: Download ksud
+        uses: actions/download-artifact@v8
+        with:
+          name: ksud-aarch64-linux-android
+          path: target/aarch64-linux-android/release
+      - name: Download LKM
+        uses: actions/download-artifact@v8
+        with:
+          name: lkm-android15-6-6
+          path: lkm
+      - name: Download signing key
+        uses: actions/download-artifact@v8
+        with:
+          name: signing-key
+          path: signing
+      - name: Repack and sign APK
+        run: |
+          set -euo pipefail
+          chmod +x target/aarch64-linux-android/release/ksud
+          ls -lh manager/app/build/outputs/apk/release/ target/aarch64-linux-android/release/
+          python3 repack_apk.py repack \
+            -b release \
+            -t release \
+            -a arm64-v8a \
+            -K signing/self-key.jks \
+            -A "$KEY_ALIAS" \
+            -P "$KEYSTORE_PASSWORD" \
+            -S "$KEY_PASSWORD" \
+            --no-strip \
+            -n "KernelSU_se_qi_selfbuild_${{ github.run_number }}" \
+            -o dist
+          ls -lh dist/
+      - name: Verify signature and package contents
+        run: |
+          set -euo pipefail
+          APK=$(find dist -maxdepth 1 -name '*.apk' | head -n 1)
+          test -n "$APK"
+          echo "APK=$APK"
+          APKSIGNER=$(command -v apksigner || find "${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/build-tools" -name apksigner | sort -V | tail -n 1)
+          test -x "$APKSIGNER"
+          "$APKSIGNER" verify --verbose --print-certs "$APK" | tee apksigner-verify.txt
+          CERT_SHA=$(awk '/certificate SHA-256 digest/ {print $NF; exit}' apksigner-verify.txt)
+          echo "APK certificate SHA-256: $CERT_SHA"
+          echo "Expected certificate SHA-256: ${{ needs.prepare.outputs.expected_hash }}"
+          test "$CERT_SHA" = "${{ needs.prepare.outputs.expected_hash }}"
+          unzip -l "$APK" | grep -q 'lib/arm64-v8a/libksud.so'
+          cp lkm/kernelsu.ko dist/android15-6.6_kernelsu.ko
+          unzip -p "$APK" lib/arm64-v8a/libksud.so > dist/libksud-arm64.so
+          sha256sum dist/*.apk dist/*.ko dist/libksud-arm64.so > dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
+      - name: Upload final artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: KernelSU-se-qi-signed
+          path: dist/*
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="se-qi-selfbuild-${{ github.run_number }}"
+          gh release create "$TAG" \
+            dist/*.apk dist/*.ko dist/SHA256SUMS.txt \
+            -R "$GITHUB_REPOSITORY" \
+            --title "KernelSU PR #4155 se_qi 自签测试包 #${{ github.run_number }}" \
+            --notes "OnePlus Pad 2 Pro / android15-6.6 self-signed test build of KernelSU PR #4155 (se_qi). Package name: me.weishu.kernelsu. LKM expected cert hash: ${{ needs.prepare.outputs.expected_hash }}, size: ${{ needs.prepare.outputs.expected_size }}. Ephemeral signing key generated during this GitHub Actions run."
